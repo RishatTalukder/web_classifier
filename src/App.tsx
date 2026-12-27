@@ -1,39 +1,44 @@
 import React, { useEffect, useRef, useState } from 'react'
-import * as tf from '@tensorflow/tfjs'
 
 const App = () => {
+  const imageSize = 28;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const contextRef = useRef<CanvasRenderingContext2D | null>(null);
+  const inferenceRequestRef = useRef(0);
   const [isDrawing, setIsDrawing] = useState(false);
-  
   const [loading, setLoading] = useState(true)
-  const [model, setModel] = useState<tf.GraphModel | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [inferenceError, setInferenceError] = useState<string | null>(null)
   const [prediction, setPrediction] = useState<number | null>(null);
   const [confidence, setConfidence] = useState<string | null>(null);
 
-  // 1. Load the Graph Model
+  // Wait for the Node inference server to load the ONNX model.
   useEffect(() => {
-    const loadModel = async () => {
+    let cancelled = false
+    const checkServer = async () => {
       try {
-        const loadedModel = await tf.loadGraphModel('model/model.json')
-
-        tf.tidy(() => {
-          loadedModel.predict(tf.zeros([1, 28, 28, 1]))
-        })
-
-        setModel(loadedModel)
-        setLoading(false)
-        console.log('model loaded')
-      } catch (e) {
-        console.error(e)
+        const response = await fetch('/api/health')
+        if (!response.ok) {
+          throw new Error(`Inference server returned ${response.status}`)
+        }
+        if (!cancelled) setLoading(false)
+      } catch (cause) {
+        if (!cancelled) {
+          setError(cause instanceof Error ? cause.message : 'Could not connect to the inference server')
+          setLoading(false)
+        }
       }
     }
-    loadModel()
+
+    void checkServer()
+    return () => {
+      cancelled = true
+    }
   }, [])
 
-  // 2. Initialize Canvas (Black background, white ink)
+  // Initialize the canvas after the inference server is ready.
   useEffect(() => {
-    if (!canvasRef.current) return;
+    if (loading || error || !canvasRef.current) return;
     const canvas = canvasRef.current;
     canvas.width = 280;
     canvas.height = 280;
@@ -50,9 +55,8 @@ const App = () => {
     context.lineWidth = 16; // Thick stroke matches MNIST data properties
 
     contextRef.current = context;
-  }, [loading]); // Re-run once loading completes and canvas hits DOM
+  }, [loading, error]);
 
-  // 3. Drawing Interactions
   const startDrawing = (e: React.MouseEvent | React.TouchEvent) => {
     e.preventDefault();
     const { offsetX, offsetY } = getCoords(e);
@@ -68,8 +72,7 @@ const App = () => {
     contextRef.current.lineTo(offsetX, offsetY);
     contextRef.current.stroke();
 
-    // Trigger prediction while drawing
-    runInference();
+    void runInference();
   };
 
   const stopDrawing = () => {
@@ -93,36 +96,98 @@ const App = () => {
     if (!canvasRef.current || !contextRef.current) return;
     contextRef.current.fillStyle = "black";
     contextRef.current.fillRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+    inferenceRequestRef.current += 1;
     setPrediction(null);
     setConfidence(null);
+    setInferenceError(null);
   };
 
-  // 4. Real-time Inference Engine
-  const runInference = () => {
-    if (!model || !canvasRef.current) return;
+  const runInference = async () => {
+    if (!canvasRef.current) return;
 
-    tf.tidy(() => {
-      // Get 1-channel grayscale pixel values
-      const tensor = tf.browser.fromPixels(canvasRef.current!, 1);
-      const resized = tf.image.resizeBilinear(tensor, [28, 28]);
-      const normalized = resized.div(tf.scalar(255.0));
-      const inputBatch = normalized.expandDims(0); // Structuring matrix data shape to [1, 28, 28, 1]
+    const requestId = ++inferenceRequestRef.current;
+    const canvas = canvasRef.current;
+    const pixels = canvas.getContext('2d', { willReadFrequently: true })?.getImageData(
+      0,
+      0,
+      canvas.width,
+      canvas.height,
+    )
+    if (!pixels) return;
 
-      const output = model.predict(inputBatch) as tf.Tensor;
-      const scores = output.dataSync();
-      const highestScoreIndex = output.argMax(-1).dataSync()[0];
+    const input: number[] = [];
+    const scaleX = pixels.width / imageSize;
+    const scaleY = pixels.height / imageSize;
+    for (let y = 0; y < imageSize; y += 1) {
+      const sourceY = y * scaleY;
+      const y0 = Math.floor(sourceY);
+      const y1 = Math.min(y0 + 1, pixels.height - 1);
+      const yWeight = sourceY - y0;
 
-      setPrediction(highestScoreIndex);
-      setConfidence((scores[highestScoreIndex] * 100).toFixed(1));
-    });
+      for (let x = 0; x < imageSize; x += 1) {
+        const sourceX = x * scaleX;
+        const x0 = Math.floor(sourceX);
+        const x1 = Math.min(x0 + 1, pixels.width - 1);
+        const xWeight = sourceX - x0;
+        const topLeft = pixels.data[(y0 * pixels.width + x0) * 4];
+        const topRight = pixels.data[(y0 * pixels.width + x1) * 4];
+        const bottomLeft = pixels.data[(y1 * pixels.width + x0) * 4];
+        const bottomRight = pixels.data[(y1 * pixels.width + x1) * 4];
+        const top = topLeft + (topRight - topLeft) * xWeight;
+        const bottom = bottomLeft + (bottomRight - bottomLeft) * xWeight;
+        input.push((top + (bottom - top) * yWeight) / 255);
+      }
+    }
+
+    try {
+      const response = await fetch('/api/predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input }),
+      })
+      const result: unknown = await response.json()
+      if (!response.ok) {
+        const message =
+          typeof result === 'object' && result !== null && 'error' in result &&
+          typeof result.error === 'string'
+            ? result.error
+            : `Inference request returned ${response.status}`
+        throw new Error(message)
+      }
+      if (
+        typeof result !== 'object' ||
+        result === null ||
+        !('prediction' in result) ||
+        typeof result.prediction !== 'number' ||
+        !('confidence' in result) ||
+        typeof result.confidence !== 'number'
+      ) {
+        throw new Error('Inference server returned an invalid prediction')
+      }
+      if (requestId === inferenceRequestRef.current) {
+        setPrediction(result.prediction);
+        setConfidence((result.confidence * 100).toFixed(1));
+        setInferenceError(null);
+      }
+    } catch (cause) {
+      if (requestId === inferenceRequestRef.current) {
+        setInferenceError(cause instanceof Error ? cause.message : 'Prediction failed')
+      }
+    }
   };
 
   return (
     <div style={{ textAlign: 'center', fontFamily: 'sans-serif', padding: '20px' }}>
       <h1>Life is a Race</h1>
-      {loading ? <p>Loading model...</p> : <p>✅ Model Ready! Draw below.</p>}
+      {loading ? (
+        <p>Loading model...</p>
+      ) : error ? (
+        <p role="alert">Could not load the ONNX model: {error}</p>
+      ) : (
+        <p>✅ Model Ready! Draw below.</p>
+      )}
 
-      {!loading && (
+      {!loading && !error && (
         <>
           <div style={{ display: 'inline-block', border: '2px solid #333', borderRadius: '8px', overflow: 'hidden' }}>
             <canvas
@@ -143,6 +208,8 @@ const App = () => {
               Clear Canvas
             </button>
           </div>
+
+          {inferenceError && <p role="alert">{inferenceError}</p>}
 
           {prediction !== null && (
             <div style={{ marginTop: '20px', fontSize: '24px' }}>
