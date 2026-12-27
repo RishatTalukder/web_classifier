@@ -158,20 +158,50 @@ than the model, so the first page load may take longer than later visits.
 
 | File | Change |
 | --- | --- |
-| `src/App.tsx` | Replaced TensorFlow.js with in-browser ONNX Runtime Web inference; retained the canvas UI. |
+| `src/App.tsx` | Composes classifier status, drawing, and prediction components. |
+| `src/features/digit-classifier/DrawingCanvas.tsx` | Owns canvas initialization, drawing events, and clearing. |
+| `src/features/digit-classifier/PredictionDisplay.tsx` | Displays the predicted digit and confidence. |
+| `src/features/digit-classifier/useDigitClassifier.ts` | Owns loading, prediction, error, and stale-request state. |
+| `src/features/digit-classifier/model.ts` | Loads the ONNX session, prepares canvas pixels, and runs inference. |
 | `public/model/trying.onnx` | Replaced with an inference-only copy that preserves classifier weights. |
 | `package.json` | Removed `@tensorflow/tfjs` and added `onnxruntime-web`. |
 | `pnpm-lock.yaml` | Updated by pnpm to match the dependency change. |
 | `README.md` | Replaced Vite starter text with app run instructions. |
 | `explanation.md` | Added this implementation and troubleshooting guide. |
+| Legacy files | Removed unused TensorFlow.js/Keras model exports and unused `public/icons.svg`. |
 
-### Files intentionally unchanged
+### Why the code is split this way
 
-- `mnist_web_model/trying.onnx` remains the original model.
-- `src/main.tsx` still mounts the React application; it needed no changes.
-- The old TensorFlow.js JSON and weight files were left in place. The app no
-  longer loads them, but deleting them was unnecessary to switch inference.
-- No backend server, API handler, or Vite proxy was added.
+- `App.tsx` is a small composition layer instead of containing canvas logic and
+  model details.
+- `DrawingCanvas.tsx` can be edited independently of ONNX Runtime or prediction
+  display behavior.
+- `model.ts` keeps runtime-specific code, model tensor shapes, preprocessing,
+  and inference in one place.
+- `useDigitClassifier.ts` connects the model service to React state and guards
+  against stale predictions.
+- `PredictionDisplay.tsx` keeps result formatting out of the app shell.
+
+The original ONNX graph at `mnist_web_model/trying.onnx` remains as a source for
+rebuilding the inference-ready ONNX file. `src/main.tsx` still mounts React and
+did not need changes. No backend server, API handler, or Vite proxy was added.
+
+### Files removed
+
+These were old TensorFlow.js/Keras exports and were not loaded or referenced by
+the ONNX browser app:
+
+- `mnist_web_model/model.json`
+- `mnist_web_model/model.weights.h5`
+- `public/model/model.json`
+- `public/model/group1-shard1of1.bin`
+- `tfjs_model/model.json`
+- `tfjs_model/group1-shard1of1.bin`
+- `public/icons.svg` (the page uses `public/favicon.svg` instead)
+
+The original `mnist_web_model/trying.onnx` was retained because it is the source
+used to recreate `public/model/trying.onnx`. The active inference model and the
+favicon were also retained.
 
 ## Run and verify
 
@@ -223,7 +253,8 @@ itself remove unsupported model operators.
 The model expects exactly 784 normalized grayscale values with tensor shape
 `[1, 28, 28, 1]` and returns one row of 10 scores. If replacing the model,
 check its input name, input shape, output name, and output shape. Preprocessing
-and tensor layout in `src/App.tsx` must match the model contract.
+and tensor layout in `src/features/digit-classifier/model.ts` must match the
+model contract.
 
 ### `pnpm build` fails on ONNX Runtime Web or WASM
 
@@ -235,10 +266,3 @@ Use the browser entry point `onnxruntime-web/wasm` from the client app, not
 
 Vite automatically chooses another available port and prints it. Open the URL
 shown in the terminal. This app does not reserve a separate API port.
-
-### The old TensorFlow.js files are still in the project
-
-They are unused leftovers, not an active integration. The active code imports
-`onnxruntime-web/wasm` and fetches `/model/trying.onnx`. They can be removed in
-a separate cleanup if desired; they do not need to be deleted for browser-side
-ONNX inference to work.
