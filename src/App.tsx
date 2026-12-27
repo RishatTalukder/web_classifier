@@ -1,39 +1,61 @@
 import React, { useEffect, useRef, useState } from 'react'
-import * as tf from '@tensorflow/tfjs'
+import * as ort from 'onnxruntime-web/wasm'
+
+let modelSessionPromise: Promise<ort.InferenceSession> | null = null
+
+const loadModelSession = () => {
+  if (!modelSessionPromise) {
+    modelSessionPromise = ort.InferenceSession.create('/model/trying.onnx', {
+      executionProviders: ['wasm'],
+    }).catch((cause: unknown) => {
+      modelSessionPromise = null
+      throw cause
+    })
+  }
+  return modelSessionPromise
+}
 
 const App = () => {
+  const imageSize = 28;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const contextRef = useRef<CanvasRenderingContext2D | null>(null);
+  const resizeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const modelRef = useRef<ort.InferenceSession | null>(null);
+  const inferenceRequestRef = useRef(0);
   const [isDrawing, setIsDrawing] = useState(false);
-  
   const [loading, setLoading] = useState(true)
-  const [model, setModel] = useState<tf.GraphModel | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [inferenceError, setInferenceError] = useState<string | null>(null)
   const [prediction, setPrediction] = useState<number | null>(null);
   const [confidence, setConfidence] = useState<string | null>(null);
 
-  // 1. Load the Graph Model
+  // Load the ONNX model in the browser with the WebAssembly execution provider.
   useEffect(() => {
+    let cancelled = false
+
     const loadModel = async () => {
       try {
-        const loadedModel = await tf.loadGraphModel('model/model.json')
-
-        tf.tidy(() => {
-          loadedModel.predict(tf.zeros([1, 28, 28, 1]))
-        })
-
-        setModel(loadedModel)
+        const session = await loadModelSession()
+        if (cancelled) return
+        modelRef.current = session
         setLoading(false)
-        console.log('model loaded')
-      } catch (e) {
-        console.error(e)
+      } catch (cause) {
+        if (!cancelled) {
+          setError(cause instanceof Error ? cause.message : 'Could not load the ONNX model')
+          setLoading(false)
+        }
       }
     }
-    loadModel()
+
+    void loadModel()
+    return () => {
+      cancelled = true
+    }
   }, [])
 
-  // 2. Initialize Canvas (Black background, white ink)
+  // Initialize the canvas once the model has loaded.
   useEffect(() => {
-    if (!canvasRef.current) return;
+    if (loading || error || !canvasRef.current) return;
     const canvas = canvasRef.current;
     canvas.width = 280;
     canvas.height = 280;
@@ -50,9 +72,8 @@ const App = () => {
     context.lineWidth = 16; // Thick stroke matches MNIST data properties
 
     contextRef.current = context;
-  }, [loading]); // Re-run once loading completes and canvas hits DOM
+  }, [loading, error]);
 
-  // 3. Drawing Interactions
   const startDrawing = (e: React.MouseEvent | React.TouchEvent) => {
     e.preventDefault();
     const { offsetX, offsetY } = getCoords(e);
@@ -68,8 +89,7 @@ const App = () => {
     contextRef.current.lineTo(offsetX, offsetY);
     contextRef.current.stroke();
 
-    // Trigger prediction while drawing
-    runInference();
+    void runInference();
   };
 
   const stopDrawing = () => {
@@ -93,36 +113,76 @@ const App = () => {
     if (!canvasRef.current || !contextRef.current) return;
     contextRef.current.fillStyle = "black";
     contextRef.current.fillRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+    inferenceRequestRef.current += 1;
     setPrediction(null);
     setConfidence(null);
+    setInferenceError(null);
   };
 
-  // 4. Real-time Inference Engine
-  const runInference = () => {
-    if (!model || !canvasRef.current) return;
+  const runInference = async () => {
+    const model = modelRef.current;
+    const canvas = canvasRef.current;
+    if (!model || !canvas) return;
 
-    tf.tidy(() => {
-      // Get 1-channel grayscale pixel values
-      const tensor = tf.browser.fromPixels(canvasRef.current!, 1);
-      const resized = tf.image.resizeBilinear(tensor, [28, 28]);
-      const normalized = resized.div(tf.scalar(255.0));
-      const inputBatch = normalized.expandDims(0); // Structuring matrix data shape to [1, 28, 28, 1]
+    const requestId = ++inferenceRequestRef.current;
+    const resizeCanvas = resizeCanvasRef.current ?? document.createElement('canvas');
+    resizeCanvasRef.current = resizeCanvas;
+    resizeCanvas.width = imageSize;
+    resizeCanvas.height = imageSize;
 
-      const output = model.predict(inputBatch) as tf.Tensor;
-      const scores = output.dataSync();
-      const highestScoreIndex = output.argMax(-1).dataSync()[0];
+    const resizeContext = resizeCanvas.getContext('2d', { willReadFrequently: true });
+    if (!resizeContext) {
+      setInferenceError('Could not prepare the drawing for prediction')
+      return;
+    }
+    resizeContext.imageSmoothingEnabled = true;
+    resizeContext.drawImage(canvas, 0, 0, imageSize, imageSize);
+    const pixels = resizeContext.getImageData(0, 0, imageSize, imageSize);
+    const inputData = new Float32Array(imageSize * imageSize);
+    for (let i = 0; i < inputData.length; i += 1) {
+      inputData[i] = pixels.data[i * 4] / 255;
+    }
 
-      setPrediction(highestScoreIndex);
-      setConfidence((scores[highestScoreIndex] * 100).toFixed(1));
-    });
+    try {
+      const input = new ort.Tensor('float32', inputData, [1, imageSize, imageSize, 1]);
+      const outputs = await model.run({ [model.inputNames[0]]: input });
+      const scores = outputs[model.outputNames[0]];
+      if (!scores || scores.dims.length !== 2 || scores.dims[0] !== 1 || scores.dims[1] !== 10) {
+        throw new Error('ONNX model returned an unexpected output shape')
+      }
+      const scoreValues = scores.data;
+      if (!(scoreValues instanceof Float32Array)) {
+        throw new Error('ONNX model returned scores that are not float32')
+      }
+
+      let highestScoreIndex = 0;
+      for (let i = 1; i < scoreValues.length; i += 1) {
+        if (scoreValues[i] > scoreValues[highestScoreIndex]) highestScoreIndex = i;
+      }
+      if (requestId === inferenceRequestRef.current) {
+        setPrediction(highestScoreIndex);
+        setConfidence((scoreValues[highestScoreIndex] * 100).toFixed(1));
+        setInferenceError(null);
+      }
+    } catch (cause) {
+      if (requestId === inferenceRequestRef.current) {
+        setInferenceError(cause instanceof Error ? cause.message : 'Prediction failed')
+      }
+    }
   };
 
   return (
     <div style={{ textAlign: 'center', fontFamily: 'sans-serif', padding: '20px' }}>
       <h1>Life is a Race</h1>
-      {loading ? <p>Loading model...</p> : <p>✅ Model Ready! Draw below.</p>}
+      {loading ? (
+        <p>Loading model...</p>
+      ) : error ? (
+        <p role="alert">Could not load the ONNX model: {error}</p>
+      ) : (
+        <p>✅ Model Ready! Draw below.</p>
+      )}
 
-      {!loading && (
+      {!loading && !error && (
         <>
           <div style={{ display: 'inline-block', border: '2px solid #333', borderRadius: '8px', overflow: 'hidden' }}>
             <canvas
@@ -143,6 +203,8 @@ const App = () => {
               Clear Canvas
             </button>
           </div>
+
+          {inferenceError && <p role="alert">{inferenceError}</p>}
 
           {prediction !== null && (
             <div style={{ marginTop: '20px', fontSize: '24px' }}>
